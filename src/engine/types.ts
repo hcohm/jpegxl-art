@@ -467,6 +467,35 @@ export interface BoundedRandomResult {
   modeLabel: 'Subtle Nudge' | 'Creative Remix' | 'Fresh Discovery';
 }
 
+export type NerveCategory = 'geometry' | 'feedback' | 'rhythm' | 'color' | 'overlay';
+
+export interface LiveNerve {
+  id: string;
+  title: string;
+  subtitle: string;
+  category: NerveCategory;
+  defaultValue: number;
+  sweetMin: number;
+  sweetMax: number;
+  step: number;
+  unit?: string;
+  sensitivityScore: number;
+  responseCurve: number[];
+  impactHeatGrid: number[];
+  /** Applies `nextValue` orthogonally onto ANY latest `currentDoc`. */
+  apply: (currentDoc: StudioDocument, nextValue: number) => StudioDocument;
+  /** Reads current value of this nerve from `currentDoc`. */
+  read: (currentDoc: StudioDocument) => number;
+}
+
+export interface NerveSensitivityMask {
+  width: number;
+  height: number;
+  /** 0..255 per-pixel visual response intensity in final oriented canvas space. */
+  intensity: Uint8Array;
+  activeFraction: number;
+}
+
 export interface DirectiveMeta {
   name: string;
   category: 'geometry' | 'color' | 'filter' | 'frame' | 'spline';

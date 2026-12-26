@@ -1,5 +1,7 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { LayoutGrid, LayoutList, SlidersHorizontal, Sparkles, UploadCloud } from 'lucide-react';
+import type { CampfireEntry } from './components/CampfireStrip';
+import { EnigmaView } from './components/EnigmaView';
 import { InteractiveCanvas } from './components/InteractiveCanvas';
 import type { RandomControlSettings } from './components/RandomControl';
 import { RuleBendersPanel } from './components/RuleBendersPanel';
@@ -14,6 +16,7 @@ import { compileDocument } from './engine/compiler';
 import { evaluateDocument, tracePixel } from './engine/evaluator';
 import { createStarterDocument, registerExportedJxl } from './engine/jxlImporter';
 import { getJxlWasmClient } from './engine/jxlWasmClient';
+import { discoverLiveNerves } from './engine/nerveExtractor';
 import { parseJxlTreeCode } from './engine/parser';
 import { generateBoundedRandomDocument } from './engine/randomizer';
 import {
@@ -24,6 +27,7 @@ import {
 } from './engine/sharing';
 import type {
   JxlDirectives,
+  LiveNerve,
   PixelTraceResult,
   PresetEntry,
   RuleNode,
@@ -48,6 +52,7 @@ const AboutGuideModal = React.lazy(() =>
 );
 
 const MAX_HISTORY = 50;
+const MAX_UNSTARRED_CAMPFIRES = 24;
 
 interface WasmSnapshot {
   result: WasmRenderResult;
@@ -55,6 +60,7 @@ interface WasmSnapshot {
 }
 
 type MobileTab = 'canvas' | 'rules' | 'settings';
+type StudioMode = 'enigma' | 'classic';
 
 function loadInitialDocument(): StudioDocument {
   if (typeof window !== 'undefined' && window.location.search) {
@@ -80,6 +86,32 @@ function loadInitialDocument(): StudioDocument {
   return structuredClone(PRESETS[0].doc);
 }
 
+function renderCampfireThumbnail(targetDoc: StudioDocument): string {
+  try {
+    const res = evaluateDocument(targetDoc, { maxDim: 48 });
+    const canvas = document.createElement('canvas');
+    canvas.width = 44;
+    canvas.height = 44;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return '';
+
+    const src = document.createElement('canvas');
+    src.width = res.canvasEvalWidth;
+    src.height = res.canvasEvalHeight;
+    const sctx = src.getContext('2d');
+    if (!sctx) return '';
+    const copy = new Uint8ClampedArray(res.canvasRgba.length);
+    copy.set(res.canvasRgba);
+    sctx.putImageData(new ImageData(copy, res.canvasEvalWidth, res.canvasEvalHeight), 0, 0);
+
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(src, 0, 0, 44, 44);
+    return canvas.toDataURL('image/png');
+  } catch {
+    return '';
+  }
+}
+
 const ModalFallback: React.FC = () => (
   <div className="modal-backdrop">
     <div className="modal-loading-pill">Loading…</div>
@@ -90,6 +122,7 @@ export const App: React.FC = () => {
   const [initialDoc] = useState<StudioDocument>(() => loadInitialDocument());
   const [doc, setDoc] = useState<StudioDocument>(initialDoc);
   const [baselineDoc, setBaselineDoc] = useState<StudioDocument>(initialDoc);
+  const [studioMode, setStudioMode] = useState<StudioMode>('enigma');
 
   const docRef = useRef<StudioDocument>(doc);
   docRef.current = doc;
@@ -99,6 +132,48 @@ export const App: React.FC = () => {
   const scrubStartDocRef = useRef<StudioDocument | null>(null);
   const titleEditStartDocRef = useRef<StudioDocument | null>(null);
   const [historyVersion, setHistoryVersion] = useState(0);
+
+  // Live Nerves state (NEVER re-sensed during drag or pointer-up!)
+  const [nerveAnchorDoc, setNerveAnchorDoc] = useState<StudioDocument>(initialDoc);
+  const [nerveAnchorVersion, setNerveAnchorVersion] = useState(1);
+  const [nerves, setNerves] = useState<LiveNerve[]>(() => discoverLiveNerves(initialDoc, 5));
+  const [nerveEditsSinceSense, setNerveEditsSinceSense] = useState(0);
+  const [xyBind, setXyBind] = useState<{ xId: string | null; yId: string | null }>(() => ({
+    xId: null,
+    yId: null,
+  }));
+
+  // Ensure initial XY bindings point to the first two sensed nerves
+  useEffect(() => {
+    setXyBind((prev) => {
+      const validX = nerves.some((n) => n.id === prev.xId) ? prev.xId : nerves[0]?.id ?? null;
+      const validY =
+        nerves.some((n) => n.id === prev.yId) && prev.yId !== validX
+          ? prev.yId
+          : nerves.find((n) => n.id !== validX)?.id ?? null;
+      if (validX === prev.xId && validY === prev.yId) return prev;
+      return { xId: validX, yId: validY };
+    });
+  }, [nerves]);
+
+  // Campfire Breadcrumb Trail state
+  const [campfires, setCampfires] = useState<CampfireEntry[]>(() => {
+    const id = uid('cf');
+    return [
+      {
+        id,
+        title: initialDoc.title,
+        doc: structuredClone(initialDoc),
+        thumbnailUrl: renderCampfireThumbnail(initialDoc),
+        byteLength: null,
+        starred: false,
+        createdAt: Date.now(),
+      },
+    ];
+  });
+  const [activeCampfireId, setActiveCampfireId] = useState<string | null>(
+    () => campfires[0]?.id ?? null
+  );
 
   const [activeFnId, setActiveFnId] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<WorkspaceViewMode>('visual');
@@ -148,6 +223,51 @@ export const App: React.FC = () => {
     }, 2200);
   }, []);
 
+  const senseNerves = useCallback((targetDoc: StudioDocument) => {
+    const sensed = discoverLiveNerves(targetDoc, 5);
+    setNerveAnchorDoc(targetDoc);
+    setNerveAnchorVersion((v) => v + 1);
+    setNerves(sensed);
+    setNerveEditsSinceSense(0);
+    setXyBind({
+      xId: sensed[0]?.id ?? null,
+      yId: sensed[1]?.id ?? null,
+    });
+  }, []);
+
+  const dropCampfire = useCallback(
+    (targetDoc: StudioDocument, titleOverride?: string, byteLength: number | null = null) => {
+      const id = uid('cf');
+      const entry: CampfireEntry = {
+        id,
+        title: titleOverride ?? targetDoc.title,
+        doc: structuredClone(targetDoc),
+        thumbnailUrl: renderCampfireThumbnail(targetDoc),
+        byteLength,
+        starred: false,
+        createdAt: Date.now(),
+      };
+      setCampfires((prev) => {
+        const next = [entry, ...prev];
+        // Evict oldest unstarred entries beyond MAX_UNSTARRED_CAMPFIRES; never evict starred!
+        let unstarredCount = next.filter((c) => !c.starred).length;
+        if (unstarredCount <= MAX_UNSTARRED_CAMPFIRES) return next;
+        const kept: CampfireEntry[] = [];
+        for (let i = next.length - 1; i >= 0; i--) {
+          const item = next[i];
+          if (!item.starred && unstarredCount > MAX_UNSTARRED_CAMPFIRES) {
+            unstarredCount--;
+            continue;
+          }
+          kept.push(item);
+        }
+        return kept.reverse();
+      });
+      setActiveCampfireId(id);
+    },
+    []
+  );
+
   // Listen for offline PWA readiness broadcast from src/main.tsx
   useEffect(() => {
     const onReady = () => setOfflineReady(true);
@@ -192,6 +312,14 @@ export const App: React.FC = () => {
     }
   }, [pushHistory]);
 
+  const handleNerveScrubEnd = useCallback(() => {
+    const changed = Boolean(scrubStartDocRef.current && scrubStartDocRef.current !== docRef.current);
+    handleScrubEnd();
+    if (changed) {
+      setNerveEditsSinceSense((n) => n + 1);
+    }
+  }, [handleScrubEnd]);
+
   const handleUndo = useCallback(() => {
     const prev = pastRef.current.pop();
     if (!prev) return;
@@ -215,11 +343,12 @@ export const App: React.FC = () => {
     const restored = structuredClone(baselineDoc);
     commitDoc(() => restored, true);
     setBaselineDoc(restored);
+    senseNerves(restored);
     setActiveFnId(null);
     setPinnedMaskId(null);
     setPinnedCoord(null);
     showToast(`Reset to "${baselineDoc.title}"`);
-  }, [baselineDoc, commitDoc, showToast]);
+  }, [baselineDoc, commitDoc, senseNerves, showToast]);
 
   // Keyboard shortcuts: Undo / Redo (Cmd/Ctrl+Z, Cmd/Ctrl+Shift+Z, Cmd/Ctrl+Y) + Guide (?)
   useEffect(() => {
@@ -304,14 +433,14 @@ export const App: React.FC = () => {
     return () => window.clearTimeout(timer);
   }, [doc]);
 
-  // Compile & evaluate synchronously (adaptive maxDim while scrubbing for smooth interaction)
+  // Compile & evaluate synchronously (adaptive maxDim while scrubbing for smooth 60fps interaction)
   const compiled = useMemo(() => compileDocument(doc), [doc]);
   const evalResult = useMemo(
     () => evaluateDocument(doc, { maxDim: isScrubbing ? 128 : 256 }),
     [doc, isScrubbing]
   );
 
-  // Latest-wins debounced libjxl WASM compile + decode, bound to the exact doc snapshot
+  // Latest-wins debounced libjxl WASM compile + decode, bound to exact doc snapshot
   useEffect(() => {
     let active = true;
     const renderDocSnapshot = doc;
@@ -323,6 +452,14 @@ export const App: React.FC = () => {
         if (!active) return;
         setWasmEntry({ result: res, doc: renderDocSnapshot });
         setWasmBusy(false);
+        // Backfill real .jxl byte size onto the active campfire if it was dropped without bytes
+        setCampfires((prev) =>
+          prev.map((c) =>
+            c.id === activeCampfireId && c.byteLength === null && c.title === renderDocSnapshot.title
+              ? { ...c, byteLength: res.byteLength }
+              : c
+          )
+        );
       })
       .catch((err: unknown) => {
         if (!active) return;
@@ -332,7 +469,7 @@ export const App: React.FC = () => {
     return () => {
       active = false;
     };
-  }, [compiled.code, doc, isScrubbing]);
+  }, [activeCampfireId, compiled.code, doc, isScrubbing]);
 
   // Trace pinned pixel
   const pinnedTrace: PixelTraceResult | null = useMemo(() => {
@@ -380,25 +517,46 @@ export const App: React.FC = () => {
     [commitDoc]
   );
 
+  const handleApplyNerve = useCallback(
+    (nerve: LiveNerve, value: number) => {
+      commitDoc((prev) => nerve.apply(prev, value), !scrubStartDocRef.current);
+    },
+    [commitDoc]
+  );
+
+  const handleApplyXY = useCallback(
+    (nerveX: LiveNerve, valueX: number, nerveY: LiveNerve, valueY: number) => {
+      commitDoc(
+        (prev) => nerveY.apply(nerveX.apply(prev, valueX), valueY),
+        !scrubStartDocRef.current
+      );
+    },
+    [commitDoc]
+  );
+
   const loadDocumentAsBaseline = useCallback(
-    (nextDoc: StudioDocument, message: string) => {
+    (nextDoc: StudioDocument, message: string, shouldDropCampfire = true) => {
       commitDoc(() => nextDoc, true);
       setBaselineDoc(nextDoc);
+      senseNerves(nextDoc);
+      if (shouldDropCampfire) {
+        dropCampfire(nextDoc, nextDoc.title, null);
+      }
       setActiveFnId(null);
       setPinnedMaskId(null);
       setPinnedCoord(null);
       showToast(message);
     },
-    [commitDoc, showToast]
+    [commitDoc, dropCampfire, senseNerves, showToast]
   );
 
   const handleSelectPreset = (preset: PresetEntry) => {
-    loadDocumentAsBaseline(structuredClone(preset.doc), `Loaded "${preset.title}"`);
+    loadDocumentAsBaseline(structuredClone(preset.doc), `Loaded "${preset.title}"`, true);
   };
 
   const handleNewStarter = (template: StarterTemplate) => {
     const starter = createStarterDocument(template);
-    loadDocumentAsBaseline(starter, `Started "${starter.title}"`);
+    loadDocumentAsBaseline(starter, `Started "${starter.title}"`, true);
   };
 
   const handleRandomRoll = useCallback(() => {
@@ -409,12 +567,28 @@ export const App: React.FC = () => {
       lockDirectives: randomSettings.lockDirectives,
     });
     commitDoc(() => res.doc, true);
+    senseNerves(res.doc);
+    dropCampfire(res.doc, `${res.doc.title} #${res.seed}`, null);
     setLastRandomSeed(res.seed);
     setActiveFnId(null);
     setPinnedMaskId(null);
     setPinnedCoord(null);
     showToast(`${res.modeLabel} · ${Math.round(randomSettings.amount * 100)}% (seed #${res.seed})`);
-  }, [commitDoc, randomSettings, showToast]);
+  }, [commitDoc, dropCampfire, randomSettings, senseNerves, showToast]);
+
+  const handleSelectCampfire = useCallback(
+    (entry: CampfireEntry) => {
+      const copy = structuredClone(entry.doc);
+      commitDoc(() => copy, true);
+      setActiveCampfireId(entry.id);
+      senseNerves(copy);
+      setActiveFnId(null);
+      setPinnedMaskId(null);
+      setPinnedCoord(null);
+      showToast(`Returned to campfire "${entry.title}"`);
+    },
+    [commitDoc, senseNerves, showToast]
+  );
 
   const handleCreateFn = () => {
     const newFn: StudioFunctionDef = {
@@ -475,6 +649,7 @@ export const App: React.FC = () => {
   };
 
   const handleJumpToRule = (blockId: string) => {
+    setStudioMode('classic');
     setMobileTab('rules');
     if (canvasFocus) setCanvasFocus(false);
     window.setTimeout(() => {
@@ -488,7 +663,6 @@ export const App: React.FC = () => {
 
   const handleDownloadJxl = () => {
     if (!wasmEntry) return;
-    // Always register the exact document snapshot that compiled these .jxl bytes
     registerExportedJxl(wasmEntry.result.jxlBytes, wasmEntry.doc);
     const copy = new Uint8Array(wasmEntry.result.jxlBytes.length);
     copy.set(wasmEntry.result.jxlBytes);
@@ -541,6 +715,10 @@ export const App: React.FC = () => {
 
       <TopBar
         title={doc.title}
+        studioMode={studioMode}
+        onToggleStudioMode={() =>
+          setStudioMode((m) => (m === 'enigma' ? 'classic' : 'enigma'))
+        }
         onTitleFocus={() => {
           titleEditStartDocRef.current = docRef.current;
         }}
@@ -588,99 +766,157 @@ export const App: React.FC = () => {
         }}
       />
 
-      <main
-        className={`studio-main ${canvasFocus ? 'canvas-focus' : ''} ${
-          tabletDrawerOpen ? 'drawer-open' : ''
-        } mobile-tab-${mobileTab}`}
-      >
-        <RuleWorkspace
+      {studioMode === 'enigma' ? (
+        <EnigmaView
           doc={doc}
-          activeFnId={activeFnId}
-          onSelectFn={setActiveFnId}
-          onCreateFn={handleCreateFn}
-          onUpdateFn={handleUpdateFn}
-          onDuplicateFn={handleDuplicateFn}
-          onDeleteFn={handleDeleteFn}
-          compiled={compiled}
-          evalResult={evalResult}
-          viewMode={viewMode}
-          onViewModeChange={setViewMode}
-          pinnedMaskId={pinnedMaskId}
-          activeTraceIds={activeTraceIds}
-          onHoverMask={setHoveredMaskId}
-          onTogglePinMask={(id) => setPinnedMaskId((cur) => (cur === id ? null : id))}
-          onUpdateNode={handleUpdateNode}
-          onPromoteToFunction={handlePromoteToFunction}
-          onImportDocument={(imported) => {
-            loadDocumentAsBaseline(imported, 'Parsed & folded into Visual Rules');
-          }}
-          onScrubStart={handleScrubStart}
-          onScrubEnd={handleScrubEnd}
-        />
-
-        <InteractiveCanvas
-          directives={doc.directives}
+          anchorDoc={nerveAnchorDoc}
+          anchorVersion={nerveAnchorVersion}
           compiled={compiled}
           evalResult={evalResult}
           wasmResult={wasmResult}
           isScrubbing={isScrubbing}
-          activeMaskId={activeMaskId}
-          pinnedTrace={pinnedTrace}
-          onPinPixel={(x, y, channel = 0) => setPinnedCoord({ x, y, channel })}
-          onClearPin={() => setPinnedCoord(null)}
-          onJumpToRule={handleJumpToRule}
-          onUpdateNode={handleUpdateNode}
-          onUpdateDirectives={handleUpdateDirectives}
+          nerves={nerves}
+          nerveEditsSinceSense={nerveEditsSinceSense}
+          xyBind={xyBind}
+          campfires={campfires}
+          activeCampfireId={activeCampfireId}
+          onBindX={(id) =>
+            setXyBind((prev) => ({
+              xId: id,
+              yId: prev.yId === id ? prev.xId : prev.yId,
+            }))
+          }
+          onBindY={(id) =>
+            setXyBind((prev) => ({
+              xId: prev.xId === id ? prev.yId : prev.xId,
+              yId: id,
+            }))
+          }
+          onApplyNerve={handleApplyNerve}
+          onApplyXY={handleApplyXY}
+          onResense={() => {
+            senseNerves(docRef.current);
+            showToast('Re-sensed Live Nerves around current artwork');
+          }}
+          onRandomRoll={handleRandomRoll}
+          onOpenHood={() => setStudioMode('classic')}
           onScrubStart={handleScrubStart}
-          onScrubEnd={handleScrubEnd}
+          onScrubEnd={handleNerveScrubEnd}
+          onDropCampfire={() => {
+            dropCampfire(
+              docRef.current,
+              docRef.current.title,
+              wasmEntry?.doc === docRef.current ? wasmEntry.result.byteLength : null
+            );
+            showToast('Dropped campfire snapshot');
+          }}
+          onSelectCampfire={handleSelectCampfire}
+          onToggleStarCampfire={(id) =>
+            setCampfires((prev) =>
+              prev.map((c) => (c.id === id ? { ...c, starred: !c.starred } : c))
+            )
+          }
+          onRemoveCampfire={(id) =>
+            setCampfires((prev) => prev.filter((c) => c.id !== id))
+          }
         />
+      ) : (
+        <>
+          <main
+            className={`studio-main ${canvasFocus ? 'canvas-focus' : ''} ${
+              tabletDrawerOpen ? 'drawer-open' : ''
+            } mobile-tab-${mobileTab}`}
+          >
+            <RuleWorkspace
+              doc={doc}
+              activeFnId={activeFnId}
+              onSelectFn={setActiveFnId}
+              onCreateFn={handleCreateFn}
+              onUpdateFn={handleUpdateFn}
+              onDuplicateFn={handleDuplicateFn}
+              onDeleteFn={handleDeleteFn}
+              compiled={compiled}
+              evalResult={evalResult}
+              viewMode={viewMode}
+              onViewModeChange={setViewMode}
+              pinnedMaskId={pinnedMaskId}
+              activeTraceIds={activeTraceIds}
+              onHoverMask={setHoveredMaskId}
+              onTogglePinMask={(id) => setPinnedMaskId((cur) => (cur === id ? null : id))}
+              onUpdateNode={handleUpdateNode}
+              onPromoteToFunction={handlePromoteToFunction}
+              onImportDocument={(imported) => {
+                loadDocumentAsBaseline(imported, 'Parsed & folded into Visual Rules', true);
+              }}
+              onScrubStart={handleScrubStart}
+              onScrubEnd={handleScrubEnd}
+            />
 
-        {tabletDrawerOpen && (
-          <div
-            className="tablet-drawer-backdrop"
-            onClick={() => setTabletDrawerOpen(false)}
-          />
-        )}
+            <InteractiveCanvas
+              directives={doc.directives}
+              compiled={compiled}
+              evalResult={evalResult}
+              wasmResult={wasmResult}
+              isScrubbing={isScrubbing}
+              activeMaskId={activeMaskId}
+              pinnedTrace={pinnedTrace}
+              onPinPixel={(x, y, channel = 0) => setPinnedCoord({ x, y, channel })}
+              onClearPin={() => setPinnedCoord(null)}
+              onJumpToRule={handleJumpToRule}
+              onUpdateNode={handleUpdateNode}
+              onUpdateDirectives={handleUpdateDirectives}
+              onScrubStart={handleScrubStart}
+              onScrubEnd={handleScrubEnd}
+            />
 
-        <RuleBendersPanel
-          directives={doc.directives}
-          onUpdate={handleUpdateDirectives}
-          onScrubStart={handleScrubStart}
-          onScrubEnd={handleScrubEnd}
-        />
-      </main>
+            {tabletDrawerOpen && (
+              <div
+                className="tablet-drawer-backdrop"
+                onClick={() => setTabletDrawerOpen(false)}
+              />
+            )}
 
-      {/* Mobile Bottom Navigation Bar (< 768px) */}
-      <nav className="mobile-bottom-nav" aria-label="Studio sections">
-        <button
-          type="button"
-          className={mobileTab === 'canvas' ? 'active' : ''}
-          onClick={() => setMobileTab('canvas')}
-        >
-          <Sparkles size={16} />
-          <span>Canvas</span>
-        </button>
-        <button
-          type="button"
-          className={mobileTab === 'rules' ? 'active' : ''}
-          onClick={() => setMobileTab('rules')}
-        >
-          <LayoutList size={16} />
-          <span>Rules</span>
-        </button>
-        <button
-          type="button"
-          className={mobileTab === 'settings' ? 'active' : ''}
-          onClick={() => setMobileTab('settings')}
-        >
-          <SlidersHorizontal size={16} />
-          <span>Settings</span>
-        </button>
-        <button type="button" onClick={() => setGalleryOpen(true)}>
-          <LayoutGrid size={16} />
-          <span>Gallery</span>
-        </button>
-      </nav>
+            <RuleBendersPanel
+              directives={doc.directives}
+              onUpdate={handleUpdateDirectives}
+              onScrubStart={handleScrubStart}
+              onScrubEnd={handleScrubEnd}
+            />
+          </main>
+
+          {/* Mobile Bottom Navigation Bar (< 768px) */}
+          <nav className="mobile-bottom-nav" aria-label="Studio sections">
+            <button
+              type="button"
+              className={mobileTab === 'canvas' ? 'active' : ''}
+              onClick={() => setMobileTab('canvas')}
+            >
+              <Sparkles size={16} />
+              <span>Canvas</span>
+            </button>
+            <button
+              type="button"
+              className={mobileTab === 'rules' ? 'active' : ''}
+              onClick={() => setMobileTab('rules')}
+            >
+              <LayoutList size={16} />
+              <span>Rules</span>
+            </button>
+            <button
+              type="button"
+              className={mobileTab === 'settings' ? 'active' : ''}
+              onClick={() => setMobileTab('settings')}
+            >
+              <SlidersHorizontal size={16} />
+              <span>Settings</span>
+            </button>
+            <button type="button" onClick={() => setGalleryOpen(true)}>
+              <LayoutGrid size={16} />
+              <span>Gallery</span>
+            </button>
+          </nav>
+        </>
+      )}
 
       <Suspense fallback={<ModalFallback />}>
         {galleryOpen && (
@@ -709,7 +945,7 @@ export const App: React.FC = () => {
           <ImportJxlModal
             file={importFile}
             onImport={(importedDoc, sourceLabel) => {
-              loadDocumentAsBaseline(importedDoc, sourceLabel);
+              loadDocumentAsBaseline(importedDoc, sourceLabel, true);
             }}
             onClose={() => setImportFile(null)}
           />

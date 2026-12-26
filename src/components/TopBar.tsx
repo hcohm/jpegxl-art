@@ -14,8 +14,10 @@ import {
   RotateCcw,
   Share2,
   SlidersHorizontal,
+  Sparkles,
   Undo2,
   Wifi,
+  Wrench,
 } from 'lucide-react';
 import type { CompiledProgram, EvaluationResult, WasmRenderResult } from '../engine/types';
 import { RandomControl, type RandomControlSettings } from './RandomControl';
@@ -32,6 +34,8 @@ const STARTER_OPTIONS: Array<{ id: StarterTemplate; label: string; desc: string 
 
 interface TopBarProps {
   title: string;
+  studioMode: 'enigma' | 'classic';
+  onToggleStudioMode: () => void;
   onTitleFocus: () => void;
   onTitleChange: (title: string) => void;
   onTitleBlur: () => void;
@@ -67,6 +71,8 @@ interface TopBarProps {
 
 export const TopBar: React.FC<TopBarProps> = ({
   title,
+  studioMode,
+  onToggleStudioMode,
   onTitleFocus,
   onTitleChange,
   onTitleBlur,
@@ -311,22 +317,39 @@ export const TopBar: React.FC<TopBarProps> = ({
         />
 
         <button
-          className={`btn btn-icon desktop-focus-btn ${canvasFocus ? 'btn-active' : ''}`}
-          onClick={onToggleCanvasFocus}
-          title={canvasFocus ? 'Exit Canvas Focus' : 'Expand Canvas Focus'}
-          aria-label={canvasFocus ? 'Exit Canvas Focus' : 'Expand Canvas Focus'}
+          className={`btn ${studioMode === 'enigma' ? 'btn-accent-violet' : 'btn-primary'}`}
+          onClick={onToggleStudioMode}
+          title={
+            studioMode === 'enigma'
+              ? 'Open the Hood — inspect and edit the full rule tree & codec settings'
+              : 'Return to Enigma Surface — art-first Live Nerves & XY Pad'
+          }
         >
-          {canvasFocus ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+          {studioMode === 'enigma' ? <Wrench size={13} /> : <Sparkles size={13} />}
+          <span>{studioMode === 'enigma' ? 'Open the Hood' : 'Enigma Surface'}</span>
         </button>
-        <button
-          className={`btn btn-sm tablet-settings-btn ${tabletDrawerOpen ? 'btn-active' : ''}`}
-          onClick={onToggleTabletDrawer}
-          title="Toggle Rule Benders settings drawer"
-          aria-label="Settings"
-        >
-          <SlidersHorizontal size={12} />
-          Settings
-        </button>
+
+        {studioMode === 'classic' && (
+          <>
+            <button
+              className={`btn btn-icon desktop-focus-btn ${canvasFocus ? 'btn-active' : ''}`}
+              onClick={onToggleCanvasFocus}
+              title={canvasFocus ? 'Exit Canvas Focus' : 'Expand Canvas Focus'}
+              aria-label={canvasFocus ? 'Exit Canvas Focus' : 'Expand Canvas Focus'}
+            >
+              {canvasFocus ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+            </button>
+            <button
+              className={`btn btn-sm tablet-settings-btn ${tabletDrawerOpen ? 'btn-active' : ''}`}
+              onClick={onToggleTabletDrawer}
+              title="Toggle Rule Benders settings drawer"
+              aria-label="Settings"
+            >
+              <SlidersHorizontal size={12} />
+              Settings
+            </button>
+          </>
+        )}
         <button className="btn" onClick={onShare} title="Share studio or januschka zcode URL">
           <Share2 size={13} />
           <span className="hide-compact">Share</span>

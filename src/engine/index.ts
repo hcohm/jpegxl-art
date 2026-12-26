@@ -8,3 +8,4 @@ export * from './jxlWasmClient';
 export * from './sharing';
 export * from './jxlImporter';
 export * from './randomizer';
+export * from './nerveExtractor';
